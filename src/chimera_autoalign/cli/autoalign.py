@@ -1,171 +1,177 @@
-#! /usr/bin/env python
-# -*- coding: iso-8859-1 -*-
-
-# chimera - observatory automation system
-# Copyright (C) 2006-2007  P. Henrique Silva <henrique@astro.ufsc.br>
-
-# This program is free software; you can redistribute it and/or
-# modify it under the terms of the GNU General Public License
-# as published by the Free Software Foundation; either version 2
-# of the License, or (at your option) any later version.
-
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-
-# You should have received a copy of the GNU General Public License
-# along with this program; if not, write to the Free Software
-# Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA
-# 02110-1301, USA.
-
-from chimera.core.cli import ChimeraCLI, action, parameter, ParameterType
-from chimera.core.callback import callback
-#from chimera.core.exceptions import ChimeraException
-
-from chimera.interfaces.autofocus import StarNotFoundException, FocusNotFoundException
-from chimera.interfaces.focuser import InvalidFocusPositionException, FocuserFeature
-from chimera.interfaces.filterwheel import InvalidFilterPositionException
-from chimera.util.sextractor import SExtractorException
-
-from chimera.util.ds9 import DS9
+#!/usr/bin/env python
+# SPDX-FileCopyrightText: 2006-present Paulo Henrique Silva <ph.silva@gmail.com>
+# SPDX-FileCopyrightText: 2015-present Tiago Ribeiro de Souza <tiago.astro@gmail.com>
+# SPDX-FileCopyrightText: 2015-present William Schoenell <wschoenell@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
 
 import sys
-import time
-import os
-import re
-from astropy import units as u
-import copy
+
+from astropy import units
+from astropy.coordinates import Angle
+from chimera.cli.cli import ChimeraCLI, ParameterType, action
+from chimera.util.ds9 import DS9
+
+
+def _dms(value):
+    return Angle(value, unit=units.degree).to_string(
+        unit=units.degree, sep=(":", ":", " ")
+    )
+
 
 class ChimeraAutoAlign(ChimeraCLI):
-
     def __init__(self):
         ChimeraCLI.__init__(
-            self, "chimera-autoalign", "Focuser/Hexapod controller", 0.1, port=9004)
+            self, "chimera-autoalign", "Focuser/Hexapod controller", "0.1"
+        )
 
-        self.addHelpGroup("FOCUS", "Focus")
-        self.addInstrument(name="focuser",
-                           cls="Focuser",
-                           required=True,
-                           helpGroup="FOCUS",
-                           help="Focuser instrument to be used")
-        self.addController(name="autoalign",
-                           cls="AutoAlign",
-                           required=True,
-                           helpGroup="FOCUS",
-                           help="Autoalign controller to be used")
+        self.add_help_group("FOCUS", "Focus")
+        self.add_instrument(
+            name="focuser",
+            cls="Focuser",
+            required=True,
+            help_group="FOCUS",
+            help="Focuser instrument to be used",
+        )
+        self.add_controller(
+            name="autoalign",
+            cls="AutoAlign",
+            required=True,
+            help_group="FOCUS",
+            help="Autoalign controller to be used",
+        )
 
-        self.addHelpGroup("AUTOALIGN", "Autoalign")
-        self.addParameters(dict(name="autoalign_exptime",
-                                short="-t",
-                                long="exptime",
-                                type="float",
-                                helpGroup="AUTOALIGN",
-                                help="Defines autoalign frame exposure time.",
-                                metavar="EXPTIME",
-                                default=30.0),
-                           dict(name="autoalign_nodisplay",
-                                long="disable-display",
-                                type=ParameterType.BOOLEAN,
-                                helpGroup="AUTOALIGN",
-                                help="Disable interactive display during autoalign",
-                                default=False),
-                           dict(name="autoalign_mark",
-                                long="mark",
-                                type=ParameterType.BOOLEAN,
-                                helpGroup="AUTOALIGN",
-                                help="Mark stars used for donut fit on display (only relevant wif display is enable)",
-                                default=False),
-                           dict(name="autoalign_filter",
-                                long="filter",
-                                helpGroup="AUTOALIGN",
-                                help="Which filter to use in the autoalign run.",
-                                default="use-current-filter"),
-                           dict(name="autoalign_defocus",
-                                long="defocus",
-                                helpGroup="AUTOALIGN",
-                                help="How much to defocus the telescope before starting autoalign.",
-                                default=None),
-                           dict(name="autoalign_intra",
-                                long="intra",
-                                type=ParameterType.BOOLEAN,
-                                helpGroup="AUTOALIGN",
-                                help="Image is intra-focal",
-                                default=True),
-                           dict(name="autoalign_binning",
-                                long="binning",
-                                helpGroup="AUTOALIGN",
-                                help="Binning to use in acquisition.",
-                                default=None),
-                           dict(name="autoalign_window",
-                                long="window",
-                                helpGroup="AUTOALIGN",
-                                help="Window to use in acquisition.",
-                                default=None),
-                           dict(name="autoalign_check_stellar_ditribution",
-                                long="check",
-                                helpGroup="AUTOALIGN",
-                                help="Check stellar distribution during autoalign procedure.",
-                                default=None),
-                           dict(name="autoalign_minimum_star",
-                                type=int,
-                                long="minimum_star",
-                                helpGroup="AUTOALIGN",
-                                help="Minimum number of stars to be used in the align procedure.",
-                                default=100),
-                           dict(name="autoalign_niter",
-                                long="niter",
-                                type=int,
-                                helpGroup="AUTOALIGN",
-                                help="Maximum number of iterations. (default = 10)",
-                                default=10),
-                           dict(name="autoalign_object",
-                                long="object",
-                                helpGroup="AUTOALIGN",
-                                help="Object name used for alignment procedure, to include in fits headers.",
-                                default='autoalign field'),
-                           )
+        self.add_help_group("AUTOALIGN", "Autoalign")
+        self.add_parameters(
+            dict(
+                name="autoalign_exptime",
+                short="-t",
+                long="exptime",
+                type="float",
+                help_group="AUTOALIGN",
+                help="Defines autoalign frame exposure time.",
+                metavar="EXPTIME",
+                default=30.0,
+            ),
+            dict(
+                name="autoalign_nodisplay",
+                long="disable-display",
+                type=ParameterType.BOOLEAN,
+                help_group="AUTOALIGN",
+                help="Disable interactive display during autoalign",
+                default=False,
+            ),
+            dict(
+                name="autoalign_mark",
+                long="mark",
+                type=ParameterType.BOOLEAN,
+                help_group="AUTOALIGN",
+                help="Mark stars used for donut fit on display "
+                "(only relevant if display is enabled)",
+                default=False,
+            ),
+            dict(
+                name="autoalign_filter",
+                long="filter",
+                help_group="AUTOALIGN",
+                help="Which filter to use in the autoalign run.",
+                default="use-current-filter",
+            ),
+            dict(
+                name="autoalign_defocus",
+                long="defocus",
+                type="int",
+                help_group="AUTOALIGN",
+                help="How many steps to defocus the telescope before starting "
+                "autoalign.",
+            ),
+            dict(
+                name="autoalign_intra",
+                long="intra",
+                type=ParameterType.BOOLEAN,
+                help_group="AUTOALIGN",
+                help="Image is intra-focal",
+                default=True,
+            ),
+            dict(
+                name="autoalign_binning",
+                long="binning",
+                help_group="AUTOALIGN",
+                help="Binning to use in acquisition.",
+            ),
+            dict(
+                name="autoalign_window",
+                long="window",
+                help_group="AUTOALIGN",
+                help="Window to use in acquisition.",
+            ),
+            dict(
+                name="autoalign_check_stellar_distribution",
+                long="check",
+                type=ParameterType.BOOLEAN,
+                help_group="AUTOALIGN",
+                help="Check stellar distribution during autoalign procedure.",
+                default=False,
+            ),
+            dict(
+                name="autoalign_minimum_star",
+                type="int",
+                long="minimum_star",
+                help_group="AUTOALIGN",
+                help="Minimum number of stars to be used in the align procedure.",
+                default=100,
+            ),
+            dict(
+                name="autoalign_niter",
+                long="niter",
+                type="int",
+                help_group="AUTOALIGN",
+                help="Maximum number of iterations.",
+                default=10,
+            ),
+            dict(
+                name="autoalign_object",
+                long="object",
+                help_group="AUTOALIGN",
+                help="Object name used for alignment procedure, "
+                "to include in fits headers.",
+                default="autoalign field",
+            ),
+        )
 
-    @action(helpGroup="AUTOALIGN",
-            help="Start an autoalign session using the selected parameters.")
+    @action(
+        help_group="AUTOALIGN",
+        help="Start an autoalign session using the selected parameters.",
+    )
     def auto(self, options):
-
-        if not self.autoalign:
-            self.exit(
-                "No Autoalign controller available. Try --autofocus=..., or --help.")
-
         ds9 = None
         mark = options.autoalign_mark
 
         if not options.autoalign_nodisplay:
             try:
-                ds9 = DS9(open=True)
-            except IOError:
+                ds9 = DS9()
+            except OSError:
                 pass
 
-        @callback(self.localManager)
-        def stepComplete(position, star, frame):
-
-            self.out('# Offset X: %s'
-                     '# Offset Y: %s'
-                     '# Offset Z: %s'
-                     '# Offset U: %s'
-                     '# Offset V: %s'%( position.x,
-                                        position.y,
-                                        position.z,
-                                        position.u.to_string(unit=u.degree, sep=(':', ':', ' ')),
-                                        position.v.to_string(unit=u.degree, sep=(':', ':', ' ')) ) )
+        def step_complete(position, star, frame):
+            self.out(
+                f"# Offset X: {position['x']} mm\n"
+                f"# Offset Y: {position['y']} mm\n"
+                f"# Offset Z: {position['z']} mm\n"
+                f"# Offset U: {_dms(position['u'])}\n"
+                f"# Offset V: {_dms(position['v'])}"
+            )
 
             if ds9:
-                ds9.displayFile(frame.filename())
+                ds9.display_file(frame)
                 if mark:
-                    for s in star:
-                        ds9.set("regions command { circle %d %d %d}" % (
-                                int(star["XWIN_IMAGE"]), int(star["YWIN_IMAGE"]), int(star["FWHM_IMAGE"])))
-                ds9.set("scale mode 99.5")
+                    for s in star or []:
+                        x, y = int(s["XWIN_IMAGE"]), int(s["YWIN_IMAGE"])
+                        ds9.cmd(
+                            f"regions command {{circle {x} {y} {int(s['FWHM_IMAGE'])}}}"
+                        )
+                ds9.cmd("scale mode 99.5")
 
-
-        self.autoalign.stepComplete += stepComplete
+        self.autoalign.step_complete += step_complete
 
         if options.autoalign_filter == "use-current-filter":
             filter = False
@@ -174,48 +180,38 @@ class ChimeraAutoAlign(ChimeraCLI):
 
         if options.autoalign_defocus is not None:
             if options.autoalign_intra:
-                self.focuser.moveIn(int(options.autoalign_defocus))
+                self.focuser.move_in(int(options.autoalign_defocus))
             else:
-                self.focuser.moveOut(int(options.autoalign_defocus))
+                self.focuser.move_out(int(options.autoalign_defocus))
 
         try:
-            result = self.autoalign.align(filter=filter, exptime=options.autoalign_exptime,
-                                          binning=options.autoalign_binning,
-                                          window=options.autoalign_window,
-                                          intra=options.autoalign_intra,
-                                          check_stellar_ditribution=options.autoalign_check_stellar_ditribution,
-                                          minimum_star=options.autoalign_minimum_star,
-                                          niter=options.autoalign_niter,
-                                          object=options.autoalign_object)
+            result = self.autoalign.align(
+                filter=filter,
+                exptime=options.autoalign_exptime,
+                binning=options.autoalign_binning,
+                window=options.autoalign_window,
+                intra=options.autoalign_intra,
+                check_stellar_distribution=options.autoalign_check_stellar_distribution,
+                minimum_star=options.autoalign_minimum_star,
+                niter=options.autoalign_niter,
+                object_name=options.autoalign_object,
+            )
+        except Exception as e:
+            # remote errors arrive as plain exceptions carrying the message
+            self.exit(str(e))
 
-            self.out("Best focus position found at %s." % result.z)
-
-
-        except IOError, e:
-            self.exit(str(e))
-        except FocusNotFoundException, e:
-            self.exit(str(e))
-        except StarNotFoundException, e:
-            self.exit(str(e))
-        except SExtractorException:
-            self.exit(
-                "Couldn't find SExtractor. If you have it installed, please add it to yout PATH variable.")
-        except InvalidFilterPositionException, e:
-            self.exit(str(e))
+        self.out(f"Best focus position found at {result['z']} mm.")
 
     def __abort__(self):
-        self.out("\naborting... ", endl="")
+        self.out("\naborting... ", end="")
+        self.autoalign.stop()
 
-        # copy self.skyflat Proxy because we are running from a differente
-        # thread (yes, Pyro is tricky!)
-        autoalign = copy.copy(self.autoalign)
-        autoalign.abort()
 
 def main():
     cli = ChimeraAutoAlign()
     cli.run(sys.argv)
     cli.wait()
 
-if __name__ == '__main__':
 
+if __name__ == "__main__":
     main()

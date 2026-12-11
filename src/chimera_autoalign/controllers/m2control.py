@@ -1,671 +1,709 @@
-from __future__ import division
+# SPDX-FileCopyrightText: 2016-present Tiago Ribeiro de Souza <tiago.astro@gmail.com>
+# SPDX-FileCopyrightText: 2015-present William Schoenell <wschoenell@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
 
-from chimera.core.chimeraobject import ChimeraObject
-from chimera.core.lock import lock
-from chimera.core.event import event
-from chimera.core.exceptions import ChimeraException, ClassLoaderException
-from chimera.interfaces.focuser import InvalidFocusPositionException, FocuserAxis
-from chimera.util.coord import Coord
-from chimera.util.position import Position
-from chimera.util.enum import Enum
-
-from chimera_autoalign.util.mkoptics import HexapodAxes
-
-from collections import OrderedDict
-
-from astropy.io import fits
-from astropy import units
-from astropy.coordinates import Angle
-import numpy as np
+import os
 import threading
 import time
 
-State = Enum("ACTIVE", "STOP", "ERROR", "RANGE")
+import numpy as np
+from astropy import units
+from astropy.io import fits
+from chimera.core.chimeraobject import ChimeraObject
+from chimera.core.event import event
+from chimera.core.exceptions import ChimeraException
+from chimera.core.lock import lock
+from chimera.interfaces.focuser import FocuserAxis
+from chimera.util.coord import Coord
+from chimera.util.enum import Enum
+from chimera.util.position import Position
+from scipy.optimize import leastsq
 
-interpolationType = ['nearest', 'linear']
+from chimera_autoalign.util.mkoptics import HexapodAxes
 
-lookuptable_dtype = [('NAME', 'a25'), ('ALT', np.float), ('AZ', np.float),
-                     ('TM1', np.float), ('TM2', np.float), ('FrontRing', np.float), ('TubeRod', np.float),
-                     ('X', np.float), ('Y', np.float), ('Z', np.float),
-                     ('U', np.float), ('V', np.float),
-                     ('DX', np.float), ('DY', np.float), ('DZ', np.float),
-                     ('DU', np.float), ('DV', np.float),
-                     ('RX', np.float), ('RY', np.float), ('RZ', np.float),
-                     ('RU', np.float), ('RV', np.float),
-                     ('MASK_DX', np.int), ('MASK_DY', np.int), ('MASK_DZ', np.int),
-                     ('MASK_DU', np.int), ('MASK_DV', np.int), ('MASK_T', np.int)]
+
+class State(Enum):
+    ACTIVE = "ACTIVE"
+    STOP = "STOP"
+    ERROR = "ERROR"
+    RANGE = "RANGE"
+
+
+interpolation_type = ["nearest", "linear"]
+
+lookuptable_dtype = [
+    ("NAME", "S25"),
+    ("ALT", float),
+    ("AZ", float),
+    ("TM1", float),
+    ("TM2", float),
+    ("FrontRing", float),
+    ("TubeRod", float),
+    ("X", float),
+    ("Y", float),
+    ("Z", float),
+    ("U", float),
+    ("V", float),
+    ("DX", float),
+    ("DY", float),
+    ("DZ", float),
+    ("DU", float),
+    ("DV", float),
+    ("RX", float),
+    ("RY", float),
+    ("RZ", float),
+    ("RU", float),
+    ("RV", float),
+    ("MASK_DX", int),
+    ("MASK_DY", int),
+    ("MASK_DZ", int),
+    ("MASK_DU", int),
+    ("MASK_DV", int),
+    ("MASK_T", int),
+]
+
+AXES = "XYZUV"
+# focuser config key with the size of one step, per axis
+STEP_KEY = {axis: f"step_{axis.lower()}" for axis in "XYZUVW"}
+
 
 class LookupTableException(ChimeraException):
     pass
 
-class M2Model():
 
-    CX = np.array([])
-    CY = np.array([])
-    CZ = np.array([])
-    CU = np.array([])
-    CV = np.array([])
+def law(p, coords):
+    """The M2 control law: p0 + p1*gx + p2*gy + p3*gz + p4*t + p5*t**2."""
+    x, y, z, t = coords[0], coords[1], coords[2], coords[3]
+    return p[0] + p[1] * x + p[2] * y + p[3] * z + p[4] * t + p[5] * t * t
+
+
+def pointing_vector(alt, az):
+    """Unit pointing vector (gx, gy, gz) from alt/az in degrees."""
+    alt = np.asarray(alt, dtype=float) * np.pi / 180.0
+    az = np.asarray(az, dtype=float) * np.pi / 180.0
+    return np.cos(alt) * np.sin(az), np.cos(alt) * np.cos(az), np.sin(alt)
+
+
+def fit_law(lookuptable, axis):
+    """Fit the control law of one axis to a lookup table; returns (p, flag)."""
+    gx, gy, gz = pointing_vector(lookuptable["ALT"], lookuptable["AZ"])
+    t = np.asarray(lookuptable["TubeRod"], dtype=float)
+
+    data = np.asarray(lookuptable[axis], dtype=float)
+
+    def errfunc(p, x):
+        return law(p, x) - x[4]
+
+    p0 = np.zeros(6) + 1.0e-1
+
+    # Get good starting points for zero-point plus temperature dependency
+    ct = np.polyfit(t, data, 2)
+
+    # preserved on purpose: polyfit's highest order goes to the zero point
+    p0[0] = ct[0]
+    p0[-2] = ct[1]
+    p0[-1] = ct[2]
+
+    p1, flag = leastsq(errfunc, p0, args=([gx, gy, gz, t, data],))
+
+    return p1, flag
+
+
+class M2Model:
+    def __init__(self):
+        self.CX = np.array([])
+        self.CY = np.array([])
+        self.CZ = np.array([])
+        self.CU = np.array([])
+        self.CV = np.array([])
 
     def __getitem__(self, item):
-        if item == 'X' or item == 'CX':
+        if item == "X" or item == "CX":
             return self.CX
-        elif item == 'Y' or item == 'CY':
+        elif item == "Y" or item == "CY":
             return self.CY
-        elif item == 'Z' or item == 'CZ':
+        elif item == "Z" or item == "CZ":
             return self.CZ
-        elif item == 'U' or item == 'CU':
+        elif item == "U" or item == "CU":
             return self.CU
-        elif item == 'V' or item == 'CV':
+        elif item == "V" or item == "CV":
             return self.CV
         else:
-            raise AttributeError('No %s choose between X, Y, Z, U or V' % item)
+            raise AttributeError(f"No {item} choose between X, Y, Z, U or V")
 
     def __setitem__(self, key, value):
-
-        if key == 'X' or key == 'CX':
+        if key == "X" or key == "CX":
             self.CX = value
-        elif key == 'Y' or key == 'CY':
+        elif key == "Y" or key == "CY":
             self.CY = value
-        elif key == 'Z' or key == 'CZ':
+        elif key == "Z" or key == "CZ":
             self.CZ = value
-        elif key == 'U' or key == 'CU':
+        elif key == "U" or key == "CU":
             self.CU = value
-        elif key == 'V' or key == 'CV':
+        elif key == "V" or key == "CV":
             self.CV = value
         else:
-            raise AttributeError('No %s choose between X, Y, Z, U or V' % item)
+            raise AttributeError(f"No {key} choose between X, Y, Z, U or V")
+
 
 class M2Control(ChimeraObject):
     """
     M2 Control
     ==========
 
-    This controller implement lookup table for controlling the M2 position usefull for hexapod based
-    secondary or temperature control focusers.
+    This controller implement lookup table for controlling the M2 position
+    usefull for hexapod based secondary or temperature control focusers.
 
-    It reads a fits table with focuser information and will use a linear interpolation over a sphere between the 4
-    nearest points to determine the focuser position. It will update the position every ``update_time`` seconds.
-    The controller will start/stop with telescope tracking events.
+    It reads a fits table with focuser information and fits a model of each
+    hexapod axis against the pointing direction and the tube temperature to
+    determine the focuser position. It will update the position every
+    ``update_time`` seconds while active. The controller stops on telescope
+    slew and tracking-stopped events, and starts on tracking-started events
+    when ``auto`` is set.
 
+    The telescope must provide ``get_sensors()`` (a list of (name, value,
+    unit)) with the ``TubeRod``, ``TM1``, ``TM2`` and ``FrontRing`` sensors,
+    and the focuser ``get_offset(axis)`` to record table rows.
     """
 
-    __config__ = {'table' : None,    # a FITS file with the lookup table data. See help for the format of the table.
-                  'focuser' : None,
-                  'telescope' : None, # need a telescope in order to watch for slew/tracking events.
-                  'auto'    : False, # automatically start/stop controller on telescope events?
-                  'update_time' : 120 ,
-                  'temperature_compensation' : False,
-                  'temperature_column_name' : None ,
-                  'interpolation' : 'nearest' ,
-                  'distance_tolerance' : None, # Tolerance in the distance between nearest points and current position.
+    __config__ = {
+        "table": None,  # a FITS file with the lookup table data.
+        "focuser": None,
+        "telescope": None,  # need a telescope in order to watch for slew/tracking events.
+        # preserved on purpose: the law runs only from activate() until the next slew
+        "auto": False,  # automatically start/stop controller on telescope events?
+        "update_time": 120,
+        "temperature_compensation": False,
+        "temperature_column_name": None,
+        "interpolation": "nearest",
+        "distance_tolerance": None,  # Tolerance in the distance between nearest points and current position.
+        # step sizes (mm or deg) used when the focuser has no step_<axis> key
+        "step_x": None,
+        "step_y": None,
+        "step_z": None,
+        "step_u": None,
+        "step_v": None,
     }
 
     def __init__(self):
-
         ChimeraObject.__init__(self)
 
-        self.loopControl = threading.Condition()
+        self.loop_control = threading.Condition()
         self.loop_timeout = None
-        self.abort = threading.Event()
+        self._abort = threading.Event()
+        self._stopping = threading.Event()
         self.workingthread = None
 
         self.lookuptable = None
-        self.refPos = HexapodAxes()
-        self.refOffset = HexapodAxes()
-        self.currentPos = HexapodAxes()
+        self.ref_pos = HexapodAxes()
+        self.ref_offset = HexapodAxes()
+        self.current_pos = HexapodAxes()
         self.align_focus = None
         self.state = State.STOP
         self.m2coef = M2Model()
 
+        self._events_connected = False
+
     def __start__(self):
-
         if self["table"] is not None:
-            self.loadLookupTable(self["table"]) # will check if table contains everything it needs to
+            # will check if table contains everything it needs to
+            self.load_lookup_table(self["table"])
         else:
-            self.lookuptable = np.array([],dtype=lookuptable_dtype)
+            self.lookuptable = np.array([], dtype=lookuptable_dtype)
 
-        self._connectTelescopeEvents()
-
-        def worker():
-
-
-            self.loopControl.acquire()
-            while True:
-
-                try:
-                    self.loopControl.wait(timeout=self.loop_timeout)
-                    if self.state == State.ACTIVE:
-                        self.update()
-                    else:
-                        self.log.warning("Current state is %s, loop will pause." % self.state)
-                        self.loop_timeout = None
-                except Exception, e:
-                    self.state = State.ERROR
-                    self.log.exception(e)
-
-            self.loopControl.release()
-
-        self.workingthread = threading.Thread(target=worker)
-
-        self.workingthread.setDaemon(True)
-
+        self._stopping.clear()
+        self.workingthread = threading.Thread(
+            target=self._worker, name="m2control-loop", daemon=True
+        )
         self.workingthread.start()
 
-
     def __stop__(self):
+        self._stopping.set()
+        with self.loop_control:
+            self.loop_control.notify()
+        self._disconnect_telescope_events()
 
-        self._disconnectTelescopeEvents()
+    def _worker(self):
+        # the bus is not running yet while the manager starts objects
+        while not self._stopping.is_set() and not self._connect_telescope_events():
+            self._stopping.wait(10)
 
-    def loadLookupTable(self, tablename, hduindex = 1):
+        while not self._stopping.is_set():
+            try:
+                # update() runs outside the condition to avoid a lock-order deadlock
+                with self.loop_control:
+                    self.loop_control.wait(timeout=self.loop_timeout)
+                    if self._stopping.is_set():
+                        break
+                    active = self.state == State.ACTIVE
+                    if not active:
+                        self.log.warning(
+                            f"Current state is {self.state}, loop will pause."
+                        )
+                        self.loop_timeout = None
+                if active:
+                    self.update()
+            except Exception as e:
+                self.state = State.ERROR
+                self.log.exception(e)
 
-        hdulist = fits.open(tablename)
-        self.lookuptable = hdulist[hduindex].data
+    def load_lookup_table(self, tablename, hduindex=1):
+        with fits.open(tablename) as hdulist:
+            self.lookuptable = np.array(hdulist[hduindex].data)
+            header = hdulist[hduindex].header
 
         try:
-            self.refPos.x = hdulist[hduindex].header['REFX'] * units.mm
-            self.refPos.y = hdulist[hduindex].header['REFY'] * units.mm
-            self.refPos.z = hdulist[hduindex].header['REFZ'] * units.mm
-            self.refPos.u = hdulist[hduindex].header['REFU'] * units.degree
-            self.refPos.v = hdulist[hduindex].header['REFV'] * units.degree
+            self.ref_pos.x = header["REFX"] * units.mm
+            self.ref_pos.y = header["REFY"] * units.mm
+            self.ref_pos.z = header["REFZ"] * units.mm
+            self.ref_pos.u = header["REFU"] * units.degree
+            self.ref_pos.v = header["REFV"] * units.degree
 
-            self.refOffset.x = hdulist[hduindex].header['OREFX'] * units.mm
-            self.refOffset.y = hdulist[hduindex].header['OREFY'] * units.mm
-            self.refOffset.z = hdulist[hduindex].header['OREFZ'] * units.mm
-            self.refOffset.u = hdulist[hduindex].header['OREFU'] * units.degree
-            self.refOffset.v = hdulist[hduindex].header['OREFV'] * units.degree
+            self.ref_offset.x = header["OREFX"] * units.mm
+            self.ref_offset.y = header["OREFY"] * units.mm
+            self.ref_offset.z = header["OREFZ"] * units.mm
+            self.ref_offset.u = header["OREFU"] * units.degree
+            self.ref_offset.v = header["OREFV"] * units.degree
 
-            if 'ALFOC' in hdulist[hduindex].header.keys():
-                self.align_focus = hdulist[hduindex].header['ALFOC']
+            if "ALFOC" in header:
+                self.align_focus = header["ALFOC"]
+        except KeyError:
+            self.log.warning("Lookup table has no reference position/offset.")
 
-
-            self.m2coef.CX = np.zeros(hdulist[hduindex]['NCX'])
-            self.m2coef.CY = np.zeros(hdulist[hduindex]['NCY'])
-            self.m2coef.CZ = np.zeros(hdulist[hduindex]['NCZ'])
-            self.m2coef.CU = np.zeros(hdulist[hduindex]['NCU'])
-            self.m2coef.CV = np.zeros(hdulist[hduindex]['NCV'])
-
-            for i in range(len(self.m2coef.CX)):
-                self.m2coef.CX[i] = hdulist[hduindex]['CX%i' % i]
-            for i in range(len(self.m2coef.CY)):
-                self.m2coef.CY[i] = hdulist[hduindex]['CY%i' % i]
-            for i in range(len(self.m2coef.CZ)):
-                self.m2coef.CZ[i] = hdulist[hduindex]['CZ%i' % i]
-            for i in range(len(self.m2coef.CU)):
-                self.m2coef.CU[i] = hdulist[hduindex]['CU%i' % i]
-            for i in range(len(self.m2coef.CV)):
-                self.m2coef.CV[i] = hdulist[hduindex]['CV%i' % i]
-        except Exception, e:
-            self.log.warning('Could not load model coeficients. Fitting new table.')
-            self.fitM2Control()
-
+        # preserved on purpose: stored coefficients are never read, the table is refit
+        self.log.warning("Could not load model coeficients. Fitting new table.")
+        self.fit_m2_control()
 
         # TODO: Check dtype of lookuptable
 
-    def saveLookupTable(self, tablename):
+    def save_lookup_table(self, tablename):
+        newhdu = fits.BinTableHDU(data=self.lookuptable)
+        newhdu.header["REFX"] = self.ref_pos.x.to(units.mm).value
+        newhdu.header["REFY"] = self.ref_pos.y.to(units.mm).value
+        newhdu.header["REFZ"] = self.ref_pos.z.to(units.mm).value
+        newhdu.header["REFU"] = self.ref_pos.u.to(units.degree).value
+        newhdu.header["REFV"] = self.ref_pos.v.to(units.degree).value
 
-        newhdu = fits.BinTableHDU(data = self.lookuptable)
-        newhdu.header['REFX'] = self.refPos.x.to(units.mm).value
-        newhdu.header['REFY'] = self.refPos.y.to(units.mm).value
-        newhdu.header['REFZ'] = self.refPos.z.to(units.mm).value
-        newhdu.header['REFU'] = self.refPos.u.to(units.degree).value
-        newhdu.header['REFV'] = self.refPos.v.to(units.degree).value
+        newhdu.header["OREFX"] = self.ref_offset.x.to(units.mm).value
+        newhdu.header["OREFY"] = self.ref_offset.y.to(units.mm).value
+        newhdu.header["OREFZ"] = self.ref_offset.z.to(units.mm).value
+        newhdu.header["OREFU"] = self.ref_offset.u.to(units.degree).value
+        newhdu.header["OREFV"] = self.ref_offset.v.to(units.degree).value
 
-        newhdu.header['OREFX'] = self.refOffset.x.to(units.mm).value
-        newhdu.header['OREFY'] = self.refOffset.y.to(units.mm).value
-        newhdu.header['OREFZ'] = self.refOffset.z.to(units.mm).value
-        newhdu.header['OREFU'] = self.refOffset.u.to(units.degree).value
-        newhdu.header['OREFV'] = self.refOffset.v.to(units.degree).value
+        newhdu.header["ALFOC"] = self.align_focus
 
-        newhdu.header['ALFOC'] = self.align_focus
+        newhdu.header["NCX"] = len(self.m2coef.CX)
+        newhdu.header["NCY"] = len(self.m2coef.CY)
+        newhdu.header["NCZ"] = len(self.m2coef.CZ)
+        newhdu.header["NCU"] = len(self.m2coef.CU)
+        newhdu.header["NCV"] = len(self.m2coef.CV)
 
-        newhdu.header['NCX'] = len(self.m2coef.CX)
-        newhdu.header['NCY'] = len(self.m2coef.CY)
-        newhdu.header['NCZ'] = len(self.m2coef.CZ)
-        newhdu.header['NCU'] = len(self.m2coef.CU)
-        newhdu.header['NCV'] = len(self.m2coef.CV)
-
-        for i,c in enumerate(self.m2coef.CX):
-            newhdu.header['CX%i' % i] = c
-        for i,c in enumerate(self.m2coef.CY):
-            newhdu.header['CY%i' % i] = c
-        for i,c in enumerate(self.m2coef.CZ):
-            newhdu.header['CZ%i' % i] = c
-        for i,c in enumerate(self.m2coef.CU):
-            newhdu.header['CU%i' % i] = c
-        for i,c in enumerate(self.m2coef.CV):
-            newhdu.header['CV%i' % i] = c
+        for axis in AXES:
+            for i, c in enumerate(self.m2coef[axis]):
+                newhdu.header[f"C{axis}{i}"] = c
 
         newhdu.writeto(tablename)
 
-    def getLookupTable(self):
-        return self.lookuptable
+    def get_lookup_table(self):
+        """The lookup table as {column: [values]}, plain data for the bus."""
+        table = {}
+        for name in self.lookuptable.dtype.names:
+            column = self.lookuptable[name]
+            if column.dtype.kind == "S":
+                table[name] = [v.decode() for v in column]
+            else:
+                table[name] = column.tolist()
+        return table
 
-
-    def getState(self):
-        self.loopControl.acquire()
-        rstate = self.state
-        self.loopControl.release()
-
-        return rstate
+    def get_state(self):
+        with self.loop_control:
+            return self.state
 
     @lock
     def activate(self):
-
-        self.loopControl.acquire()
-        self.state = State.ACTIVE
-        self.abort.clear()
-        self.loop_timeout = self["update_time"]
-        self.loopControl.notify()
-        self.loopControl.release()
+        with self.loop_control:
+            self.state = State.ACTIVE
+            self._abort.clear()
+            self.loop_timeout = self["update_time"]
+            self.loop_control.notify()
 
     @lock
     def deactivate(self):
-        self.log.debug('Deactivating m2 control law loop...')
-        self.loopControl.acquire()
-        self.state = State.STOP
-        self.abort.set()
-        self.loop_timeout = None
-        self.loopControl.release()
+        self.log.debug("Deactivating m2 control law loop...")
+        with self.loop_control:
+            self.state = State.STOP
+            self._abort.set()
+            self.loop_timeout = None
 
     @lock
     def update(self, auto=False):
-
         self.log.debug("Updating M2 position...")
 
-        focuser = self.getFocuser()
+        focuser = self.get_focuser()
 
-        self.log.debug('Getting model position...')
+        self.log.debug("Getting model position...")
 
-        position_list = self.getModelPosition()
+        position_list = self.get_model_position()
 
-        #
-        # max_move_factor = 5.
-        #
-        self.abort.clear()
-        for position in position_list:
-            self.log.debug('Updating %s' % position[1])
-            currentpos = focuser.getPosition(position[1])
-            self.log.debug('Moving %s to %6.3f (current position is %6.3f)' % (position[1],position[0],currentpos))
-            if self.abort.isSet():
-                self.log.debug('M2 control sequence aborted! Stop!')
+        self._abort.clear()
+        for value, axis, step_key in position_list:
+            self.log.debug(f"Updating {axis}")
+            currentpos = focuser.get_position(axis)
+            self.log.debug(
+                f"Moving {axis} to {value:6.3f} (current position is {currentpos:6.3f})"
+            )
+            if self._abort.is_set():
+                self.log.debug("M2 control sequence aborted! Stop!")
                 break
-            elif np.abs(position[0] - currentpos) > 1e-3: # FIXME: Hard coded tolerance!!!
-                focuser.moveTo(position[0]/focuser[position[2]],axis=position[1])
+            elif np.abs(value - currentpos) > 1e-3:  # FIXME: Hard coded tolerance!!!
+                focuser.move_to(value / self._step(focuser, step_key), axis=axis)
             else:
-                self.log.debug('Offset in %s too small... Skipping...' % position[1])
-        #
-        #     currentpos = focuser.getPosition(offset[1])
-        #     diff = offset[0] - currentpos
-        #     if (offset[2] <  np.abs(diff) < max_move_factor*offset[2]) or \
-        #             (np.abs(diff) > max_move_factor*offset[2] and self.state != State.ACTIVE):
-        #         self.log.debug('Moving %s to %6.3f (current position is %6.3f)' % (offset[1],offset[0],currentpos))
-        #         focuser.moveTo(offset[0]/focuser[offset[3]],axis=offset[1])
-        #     elif np.abs(diff) >= max_move_factor*offset[2]:
-        #         moveto = currentpos +  max_move_factor*offset[2] if diff > 0 else currentpos - max_move_factor*offset[2]
-        #         self.log.debug('Offset on %s too large (%+6.2e). Maximum %5.2e. '
-        #                        'Moving to %6.3f.' % (offset[1],
-        #                                              np.abs(diff),
-        #                                              max_move_factor * offset[2],
-        #                                              moveto))
-        #         focuser.moveTo(moveto/focuser[offset[3]],axis=offset[1])
-        #     else:
-        #         self.log.debug('Offset in %s (%+6.1e) too small (threshold = %5.2e).' % (offset[1],
-        #                                                                                 diff,
-        #                                                                                 offset[2]))
+                self.log.debug(f"Offset in {axis} too small... Skipping...")
 
+        self.update_complete(position_list)
 
-        self.updateComplete(position_list)
-
-    def getTel(self):
+    def get_tel(self):
         if self["telescope"] is not None:
-            return self.getManager().getProxy(self["telescope"])
+            return self.get_proxy(self["telescope"])
         else:
             return None
 
-    def getFocuser(self):
+    def get_focuser(self):
         if self["focuser"] is not None:
-            return self.getManager().getProxy(self["focuser"])
+            return self.get_proxy(self["focuser"])
         else:
             return None
 
-    def setRefPos(self):
-        '''
+    def _step(self, focuser, key):
+        """Size of one focuser step: the focuser's own key, else ours."""
+        try:
+            step = focuser[key]
+        except Exception:
+            step = None
+        if step is None:
+            step = self[key]
+        if step is None:
+            raise ChimeraException(
+                f"Focuser has no '{key}' setting: set '{key}' on {self.get_location()}."
+            )
+        return float(step)
+
+    def set_ref_pos(self):
+        """
         Sets reference position to current focuser position.
         :return:
-        '''
+        """
 
-        focuser = self.getFocuser()
+        focuser = self.get_focuser()
         if focuser is None:
             self.log.warning("Couldn't find focuser.")
             return False
 
-        self.refPos.x = focuser.getPosition(FocuserAxis.X)*units.mm
-        self.refPos.y = focuser.getPosition(FocuserAxis.Y)*units.mm
-        self.refPos.z = focuser.getPosition(FocuserAxis.Z)*units.mm
-        self.refPos.u = focuser.getPosition(FocuserAxis.U)*units.degree
-        self.refPos.v = focuser.getPosition(FocuserAxis.V)*units.degree
+        self.ref_pos.x = focuser.get_position(FocuserAxis.X) * units.mm
+        self.ref_pos.y = focuser.get_position(FocuserAxis.Y) * units.mm
+        self.ref_pos.z = focuser.get_position(FocuserAxis.Z) * units.mm
+        self.ref_pos.u = focuser.get_position(FocuserAxis.U) * units.degree
+        self.ref_pos.v = focuser.get_position(FocuserAxis.V) * units.degree
 
-    def getRefPos(self):
-        return self.refPos
+    def get_ref_pos(self):
+        return self.ref_pos.to_dict()
 
-    def getCurrentSavedPos(self):
-        return self.currentPos
+    def get_current_saved_pos(self):
+        return self.current_pos.to_dict()
 
-    def getRefOffset(self):
-        return self.refOffset
+    def get_ref_offset(self):
+        return self.ref_offset.to_dict()
 
-    def setRefOffset(self):
-        '''
+    def set_ref_offset(self):
+        """
         Sets reference offset to current focuser position.
         :return:
-        '''
+        """
 
-        focuser = self.getFocuser()
+        focuser = self.get_focuser()
         if focuser is None:
             self.log.warning("Couldn't find focuser.")
             return False
 
-        self.log.debug('%s %s' % (self.refPos.x,focuser.getPosition(FocuserAxis.X)*units.mm))
-        self.refOffset.x = self.refPos.x-focuser.getPosition(FocuserAxis.X)*units.mm
-        self.refOffset.y = self.refPos.y-focuser.getPosition(FocuserAxis.Y)*units.mm
-        self.refOffset.z = self.refPos.z-focuser.getPosition(FocuserAxis.Z)*units.mm
-        self.refOffset.u = self.refPos.v-focuser.getPosition(FocuserAxis.U)*units.degree
-        self.refOffset.v = self.refPos.w-focuser.getPosition(FocuserAxis.V)*units.degree
+        self.log.debug(
+            f"{self.ref_pos.x} {focuser.get_position(FocuserAxis.X) * units.mm}"
+        )
+        self.ref_offset.x = (
+            self.ref_pos.x - focuser.get_position(FocuserAxis.X) * units.mm
+        )
+        self.ref_offset.y = (
+            self.ref_pos.y - focuser.get_position(FocuserAxis.Y) * units.mm
+        )
+        self.ref_offset.z = (
+            self.ref_pos.z - focuser.get_position(FocuserAxis.Z) * units.mm
+        )
+        # preserved on purpose: U from ref V and V from ref W (never set, so 0)
+        self.ref_offset.u = (
+            self.ref_pos.v - focuser.get_position(FocuserAxis.U) * units.degree
+        )
+        self.ref_offset.v = (
+            self.ref_pos.w - focuser.get_position(FocuserAxis.V) * units.degree
+        )
 
-    def goRefPos(self):
-
-        focuser = self.getFocuser()
+    def go_ref_pos(self):
+        focuser = self.get_focuser()
         if focuser is None:
             self.log.warning("Couldn't find focuser.")
             return False
 
-        focuser.moveTo(self.refPos.x.to(units.mm).value/focuser['step_x'],FocuserAxis.X)
-        focuser.moveTo(self.refPos.y.to(units.mm).value/focuser['step_y'],FocuserAxis.Y)
-        focuser.moveTo(self.refPos.z.to(units.mm).value/focuser['step_z'],FocuserAxis.Z)
-        focuser.moveTo(self.refPos.u.to(units.degree).value/focuser['step_u'],FocuserAxis.U)
-        focuser.moveTo(self.refPos.v.to(units.degree).value/focuser['step_v'],FocuserAxis.V)
+        for axis, value in (
+            (FocuserAxis.X, self.ref_pos.x.to(units.mm).value),
+            (FocuserAxis.Y, self.ref_pos.y.to(units.mm).value),
+            (FocuserAxis.Z, self.ref_pos.z.to(units.mm).value),
+            (FocuserAxis.U, self.ref_pos.u.to(units.degree).value),
+            (FocuserAxis.V, self.ref_pos.v.to(units.degree).value),
+        ):
+            focuser.move_to(float(value / self._step(focuser, STEP_KEY[axis])), axis)
 
-    def savePosition(self):
-        focuser = self.getFocuser()
+    def save_position(self):
+        focuser = self.get_focuser()
         if focuser is None:
             self.log.warning("Couldn't find focuser.")
             return False
 
-        self.currentPos.x = focuser.getPosition(FocuserAxis.X)*units.mm
-        self.currentPos.y = focuser.getPosition(FocuserAxis.Y)*units.mm
-        self.currentPos.z = focuser.getPosition(FocuserAxis.Z)*units.mm
-        self.currentPos.u = focuser.getPosition(FocuserAxis.U)*units.degree
-        self.currentPos.v = focuser.getPosition(FocuserAxis.V)*units.degree
+        self.current_pos.x = focuser.get_position(FocuserAxis.X) * units.mm
+        self.current_pos.y = focuser.get_position(FocuserAxis.Y) * units.mm
+        self.current_pos.z = focuser.get_position(FocuserAxis.Z) * units.mm
+        self.current_pos.u = focuser.get_position(FocuserAxis.U) * units.degree
+        self.current_pos.v = focuser.get_position(FocuserAxis.V) * units.degree
 
-    def setupOffset(self):
-        '''
-        Will setup the current offset based on the saved current position and the actuall current position of the
-        hexapod
+    def setup_offset(self):
+        """
+        Will setup the current offset based on the saved current position and
+        the actuall current position of the hexapod
         :return:
-        '''
+        """
 
-        focuser = self.getFocuser()
+        focuser = self.get_focuser()
         if focuser is None:
             self.log.warning("Couldn't find focuser.")
             return False
 
-        # offset_list = self.getOffset()
-        self.refOffset.x = focuser.getPosition(FocuserAxis.X)*units.mm-self.currentPos.x
-        self.refOffset.y = focuser.getPosition(FocuserAxis.Y)*units.mm-self.currentPos.y
-        self.refOffset.z = focuser.getPosition(FocuserAxis.Z)*units.mm-self.currentPos.z
-        self.refOffset.u = focuser.getPosition(FocuserAxis.U)*units.degree-self.currentPos.u
-        self.refOffset.v = focuser.getPosition(FocuserAxis.V)*units.degree-self.currentPos.v
+        self.ref_offset.x = (
+            focuser.get_position(FocuserAxis.X) * units.mm - self.current_pos.x
+        )
+        self.ref_offset.y = (
+            focuser.get_position(FocuserAxis.Y) * units.mm - self.current_pos.y
+        )
+        self.ref_offset.z = (
+            focuser.get_position(FocuserAxis.Z) * units.mm - self.current_pos.z
+        )
+        self.ref_offset.u = (
+            focuser.get_position(FocuserAxis.U) * units.degree - self.current_pos.u
+        )
+        self.ref_offset.v = (
+            focuser.get_position(FocuserAxis.V) * units.degree - self.current_pos.v
+        )
 
     def reset(self):
-        self.currentPos = HexapodAxes()
-        self.refOffset = HexapodAxes()
+        self.current_pos = HexapodAxes()
+        self.ref_offset = HexapodAxes()
 
-    def calibrate(self):
-
+    def calibrate(self, save=True):
         self.reset()
-        self.setRefPos()
+        self.set_ref_pos()
 
-        offset_list = self.getModelPosition()
-        self.currentPos.x = offset_list[0][0]*units.mm
-        self.currentPos.y = offset_list[1][0]*units.mm
-        self.currentPos.z = offset_list[2][0]*units.mm
-        self.currentPos.u = offset_list[3][0]*units.degree
-        self.currentPos.v = offset_list[4][0]*units.degree
+        offset_list = self.get_model_position()
+        self.current_pos.x = offset_list[0][0] * units.mm
+        self.current_pos.y = offset_list[1][0] * units.mm
+        self.current_pos.z = offset_list[2][0] * units.mm
+        self.current_pos.u = offset_list[3][0] * units.degree
+        self.current_pos.v = offset_list[4][0] * units.degree
 
-        self.setupOffset()
+        self.setup_offset()
 
-        self.add('calibrate_%s' % time.strftime("%Y%m%d-%H%M%S"))
-        if self["table"] is not None:
-            root = self["table"].rsplit('.')[0]
-            self.saveLookupTable('%s_%s.fits' % (root,time.strftime("%Y%m%d-%H%M%S")))
+        if save:
+            self.add(f"calibrate_{time.strftime('%Y%m%d-%H%M%S')}")
+            if self["table"] is not None:
+                root = os.path.splitext(self["table"])[0]
+                self.save_lookup_table(f"{root}_{time.strftime('%Y%m%d-%H%M%S')}.fits")
 
-    def add(self,name=''):
-
-        tel = self.getTel()
+    def add(self, name=""):
+        tel = self.get_tel()
         if tel is None:
             self.log.warning("Couldn't find telescope.")
             return False
 
-        focuser = self.getFocuser()
+        focuser = self.get_focuser()
         if focuser is None:
             self.log.warning("Couldn't find focuser.")
             return False
 
-        temp = tel.getSensors()
+        tdict = self._sensors(tel)
 
-        tdict = {}
+        entry = np.array(
+            [
+                (
+                    name,
+                    tel.get_alt(),
+                    tel.get_az(),
+                    tdict["TM1"],
+                    tdict["TM2"],
+                    tdict["FrontRing"],
+                    tdict["TubeRod"],
+                    focuser.get_position(FocuserAxis.X),
+                    focuser.get_position(FocuserAxis.Y),
+                    focuser.get_position(FocuserAxis.Z),
+                    focuser.get_position(FocuserAxis.U),
+                    focuser.get_position(FocuserAxis.V),
+                    focuser.get_offset(FocuserAxis.X),
+                    focuser.get_offset(FocuserAxis.Y),
+                    focuser.get_offset(FocuserAxis.Z),
+                    focuser.get_offset(FocuserAxis.U),
+                    focuser.get_offset(FocuserAxis.V),
+                    self.ref_pos.x.to(units.mm).value,
+                    self.ref_pos.y.to(units.mm).value,
+                    self.ref_pos.z.to(units.mm).value,
+                    self.ref_pos.u.to(units.degree).value,
+                    self.ref_pos.v.to(units.degree).value,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ),
+            ],
+            dtype=lookuptable_dtype,
+        )
 
-        for entry in temp:
-            tdict[entry[0]] = entry[1]
+        self.lookuptable = np.append(
+            np.asarray(self.lookuptable).astype(lookuptable_dtype), entry
+        )
 
-        entry = np.array([(name, tel.getAlt(), tel.getAz(),
-                           tdict['TM1'], tdict['TM2'], tdict['FrontRing'], tdict['TubeRod'],
-                           focuser.getPosition(FocuserAxis.X),
-                           focuser.getPosition(FocuserAxis.Y),
-                           focuser.getPosition(FocuserAxis.Z),
-                           focuser.getPosition(FocuserAxis.U),
-                           focuser.getPosition(FocuserAxis.V),
-                           focuser.getOffset(FocuserAxis.X),
-                           focuser.getOffset(FocuserAxis.Y),
-                           focuser.getOffset(FocuserAxis.Z),
-                           focuser.getOffset(FocuserAxis.U),
-                           focuser.getOffset(FocuserAxis.V),
-                           self.refPos.x.to(units.mm).value,
-                           self.refPos.y.to(units.mm).value,
-                           self.refPos.z.to(units.mm).value,
-                           self.refPos.u.to(units.degree).value,
-                           self.refPos.v.to(units.degree).value,
-                           0, 0, 0, 0, 0, 0),
-                          ], dtype=lookuptable_dtype)
+    @staticmethod
+    def _sensors(tel):
+        """The telescope sensors as {name: value}."""
+        return {entry[0]: entry[1] for entry in tel.get_sensors()}
 
-        self.lookuptable = np.append(self.lookuptable,entry)
+    def get_offset(self):
+        tel = self.get_tel()
+        alt, az = tel.get_position_alt_az()
+        pos = Position.from_alt_az(Coord.from_d(alt), Coord.from_d(az))
 
-    def getOffset(self):
+        dist = np.array(
+            [
+                pos.angsep(
+                    Position.from_alt_az(
+                        Coord.from_d(self.lookuptable["ALT"][i]),
+                        Coord.from_d(self.lookuptable["AZ"][i]),
+                    )
+                ).deg
+                for i in range(len(self.lookuptable))
+            ]
+        )
 
-        tel = self.getTel()
-        pos = tel.getPositionAltAz()
-
-        dist = np.array([
-                            pos.angsep(Position.fromAltAz(
-                                Coord.fromD(self.lookuptable['ALT'][i]),
-                                Coord.fromD(self.lookuptable['AZ'][i]))).D for i in range(len(self.lookuptable))
-                         ]
-                        )
-
-        if self['distance_tolerance'] is not None and np.min(dist) > self["distance_tolerance"]:
-            self.log.warning('Current position too far from closest value')
+        if (
+            self["distance_tolerance"] is not None
+            and np.min(dist) > self["distance_tolerance"]
+        ):
+            self.log.warning("Current position too far from closest value")
             self.state = State.RANGE
 
         index = np.argmin(dist)
 
-        return [
-            (self.lookuptable['X'][index] - self.lookuptable['RX'][index] + self.refPos.x.to(units.mm).value -
-             self.refOffset.x.to(units.mm).value,
-              FocuserAxis.X, 5e-4,'step_x'),
-            (self.lookuptable['Y'][index] - self.lookuptable['RY'][index] + self.refPos.y.to(units.mm).value -
-             self.refOffset.y.to(units.mm).value,
-             FocuserAxis.Y, 5e-4,'step_y'),
-            (self.lookuptable['Z'][index] - self.lookuptable['RZ'][index] + self.refPos.z.to(units.mm).value -
-             self.refOffset.z.to(units.mm).value,
-             FocuserAxis.Z, 5e-4,'step_z'),
-            (self.lookuptable['U'][index] - self.lookuptable['RU'][index] + self.refPos.u.to(units.degree).value -
-             self.refOffset.u.to(units.degree).value,
-             FocuserAxis.U, 1e-5,'step_u'),
-            (self.lookuptable['V'][index] - self.lookuptable['RV'][index] + self.refPos.v.to(units.degree).value -
-             self.refOffset.v.to(units.degree).value,
-             FocuserAxis.V, 1e-5,'step_v'), ]
+        offsets = []
+        for axis, tolerance in zip(AXES, (5e-4, 5e-4, 5e-4, 1e-5, 1e-5), strict=True):
+            unit = units.mm if axis in "XYZ" else units.degree
+            ref = getattr(self.ref_pos, axis.lower()).to(unit).value
+            off = getattr(self.ref_offset, axis.lower()).to(unit).value
+            value = (
+                self.lookuptable[axis][index]
+                - self.lookuptable[f"R{axis}"][index]
+                + ref
+                - off
+            )
+            offsets.append((float(value), FocuserAxis(axis), tolerance, STEP_KEY[axis]))
+        return offsets
 
-        # return [
-        #     (self.lookuptable['X'][index] - self.refOffset.x.to(units.mm).value +
-        #      self.lookuptable['RX'][index] - self.refPos.x.to(units.mm).value,
-        #      FocuserAxis.X, 1e-3,'step_x'),
-        #     (self.lookuptable['Y'][index] - self.refOffset.y.to(units.mm).value +
-        #      self.lookuptable['RY'][index] - self.refPos.y.to(units.mm).value,
-        #      FocuserAxis.Y, 1e-3,'step_y'),
-        #     (self.lookuptable['Z'][index] - self.refOffset.z.to(units.mm).value +
-        #      self.lookuptable['RZ'][index] - self.refPos.z.to(units.mm).value,
-        #      FocuserAxis.Z, 1e-3,'step_z'),
-        #     (self.lookuptable['U'][index] - self.refOffset.u.to(units.degree).value +
-        #      self.lookuptable['RU'][index] - self.refPos.u.to(units.degree).value,
-        #      FocuserAxis.U, 1e-3,'step_u'),
-        #     (self.lookuptable['V'][index] - self.refOffset.v.to(units.degree).value +
-        #      self.lookuptable['RV'][index] - self.refPos.v.to(units.degree).value,
-        #      FocuserAxis.V, 1e-3,'step_v'), ]
-
-    def getAlignFocus(self):
+    def get_align_focus(self):
         return self.align_focus
 
-    def setAlignFocus(self,value):
+    def set_align_focus(self, value):
         self.align_focus = value
 
-    def getModelPosition(self):
+    def get_model_position(self):
+        tel = self.get_tel()
+        alt, az = tel.get_position_alt_az()
 
-        tel = self.getTel()
-        pos = tel.getPositionAltAz()
+        tdict = self._sensors(tel)
 
-        alt = pos.alt.R
-        az = pos.az.R
+        coords = [*pointing_vector(alt, az), float(tdict["TubeRod"])]
 
-        temp = tel.getSensors()
+        positions = []
+        for axis in AXES:
+            unit = units.mm if axis in "XYZ" else units.degree
+            offset = getattr(self.ref_offset, axis.lower()).to(unit).value
+            value = law(self.m2coef[axis], coords) + offset
+            positions.append((float(value), FocuserAxis(axis), STEP_KEY[axis]))
+        return positions
 
-        tdict = {}
-
-        for entry in temp:
-            tdict[entry[0]] = entry[1]
-
-        GX = np.cos(alt)*np.sin(az)
-        GY = np.cos(alt)*np.cos(az)
-        GZ = np.sin(alt)
-        T = tdict['TubeRod']
-
-        def fitfunc(p,coords):
-            x,y,z,t = coords[0],coords[1],coords[2],coords[3]
-            return p[0] + p[1] * x + p[2] * y + p[3] * z + p[4] * t + p[5] * t * t
-
-        return [(fitfunc(self.m2coef['X'],[GX,GY,GZ,T]) + self.refOffset.x.to(units.mm).value,
-                 FocuserAxis.X, 'step_x'),
-                (fitfunc(self.m2coef['Y'],[GX,GY,GZ,T]) + self.refOffset.y.to(units.mm).value,
-                 FocuserAxis.Y, 'step_y'),
-                (fitfunc(self.m2coef['Z'],[GX,GY,GZ,T]) + self.refOffset.z.to(units.mm).value,
-                 FocuserAxis.Z, 'step_z'),
-                (fitfunc(self.m2coef['U'],[GX,GY,GZ,T]) + self.refOffset.u.to(units.degree).value,
-                 FocuserAxis.U, 'step_u'),
-                (fitfunc(self.m2coef['V'],[GX,GY,GZ,T]) + self.refOffset.v.to(units.degree).value,
-                FocuserAxis.V, 'step_v'),
-                ]
-
-    def fitM2Control(self):
-
-        for axis in 'XYZUV':
-            self._fitM2ControlAxis(axis)
+    def fit_m2_control(self):
+        for axis in AXES:
+            self._fit_m2_control_axis(axis)
 
         return True
 
-    def _fitM2ControlAxis(self,axis):
-        '''
+    def _fit_m2_control_axis(self, axis):
+        """
         Fit M2 control law for a specific axis.
         :param axis:
-        :param orders:
         :return:
-        '''
-
-        GX = np.cos(self.lookuptable['ALT'] * np.pi / 180.)*np.sin(self.lookuptable['AZ'] * np.pi / 180.)
-        GY = np.cos(self.lookuptable['ALT'] * np.pi / 180.)*np.cos(self.lookuptable['AZ'] * np.pi / 180.)
-        GZ = np.sin(self.lookuptable['ALT'] * np.pi / 180.)
-        T = self.lookuptable['TubeRod']
-
-        data = self.lookuptable[axis]
-
-        from scipy.optimize import leastsq
-
-
-        def fitfunc(p,coords):
-            x,y,z,t = coords[0],coords[1],coords[2],coords[3]
-            return p[0] + p[1] * x + p[2] * y + p[3] * z + p[4] * t + p[5] * t * t
-
-        errfunc = lambda p, x: fitfunc(p, x) - x[4]
-
-        p0 = np.zeros(6)+1.e-1
-
-        # Get good starting points for zero-point plus temperature dependency
-        ct = np.polyfit(T,data,2)
-
-        p0[0] = ct[0]
-        p0[-2] = ct[1]
-        p0[-1] = ct[2]
-
-        p1, flag = leastsq(errfunc, p0, args=([GX,GY,GZ,T,data],))
+        """
+        p1, flag = fit_law(self.lookuptable, axis)
 
         self.m2coef[axis] = p1
 
         return flag
 
-    def _connectTelescopeEvents(self):
-        # Todo
-        tel = self.getTel()
+    def _connect_telescope_events(self):
+        tel = self.get_tel()
         if tel is None:
             self.log.warning("Couldn't find telescope.")
+            return True
+
+        me = self.get_proxy()
+        try:
+            tel.slew_begin += me._watch_slew_begin
+            tel.tracking_started += me._watch_tracking_started
+            tel.tracking_stopped += me._watch_tracking_stopped
+        except Exception as e:
+            self.log.warning(f"Could not subscribe to telescope events yet: {e}")
             return False
 
-        tel.slewBegin += self.getProxy()._watchSlewBegin
-        # tel.slewComplete += self.getProxy()._watchSlewComplete
-        tel.trackingStarted += self.getProxy()._watchTrackingStarted
-        tel.trackingStopped += self.getProxy()._watchTrackingStopped
-
+        self._events_connected = True
         return True
 
-    def _disconnectTelescopeEvents(self):
-        tel = self.getTel()
-        if tel is None:
-            self.log.warning("Couldn't find telescope.")
-            return False
+    def _disconnect_telescope_events(self):
+        if not self._events_connected:
+            return
+        tel = self.get_tel()
+        me = self.get_proxy()
+        try:
+            tel.slew_begin -= me._watch_slew_begin
+            tel.tracking_started -= me._watch_tracking_started
+            tel.tracking_stopped -= me._watch_tracking_stopped
+        except Exception as e:
+            self.log.warning(f"Could not unsubscribe from telescope events: {e}")
+        self._events_connected = False
 
-        tel.slewBegin -= self.getProxy()._watchSlewBegin
-        # tel.slewComplete -= self.getProxy()._watchSlewComplete
-        tel.trackingStarted -= self.getProxy()._watchTrackingStarted
-        tel.trackingStopped -= self.getProxy()._watchTrackingStopped
-
-    def _watchSlewBegin(self,target):
-
-        # self.abort.set()
-        # self.loop_timeout = None
+    def _watch_slew_begin(self, ra, dec, epoch):
         self.deactivate()
 
-    def _watchTrackingStarted(self, position):
-
+    def _watch_tracking_started(self):
         if self["auto"]:
             self.activate()
-            # self.abort.clear()
-            # self.loop_timeout = self["update_time"]
 
-    def _watchTrackingStopped(self, position, status):
-
+    def _watch_tracking_stopped(self, status):
         self.deactivate()
-        # self.abort.set()
-        # self.loop_timeout = None
 
     @event
-    def updateComplete(self, position):
+    def update_complete(self, position):
         """
+        Raised after an update with a list of (position, axis, step key).
         """
-        pass

@@ -1,123 +1,167 @@
+# SPDX-FileCopyrightText: 2015-present Tiago Ribeiro de Souza <tiago.astro@gmail.com>
+# SPDX-FileCopyrightText: 2015-present William Schoenell <wschoenell@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
 
-from subprocess import Popen,PIPE,STDOUT
-from chimera.util.sextractor import SExtractor
-from astropy import units
-import re
+import copy
 import json
-from tempfile import NamedTemporaryFile
-from astropy.io import fits
-#from donut.zernmap import ZernMap
-import donut.zernmap
-import numpy as np
-import os
-import shutil
-
 import logging
-#import chimera.core.log
-log = logging.getLogger(__name__.replace('chimera_autoalign','chimera'))
-donut.zernmap.log = log
+import os
+import re
+import shlex
+import subprocess
+from tempfile import NamedTemporaryFile
 
-class MkOpticsException(Exception):
+import numpy as np
+from astropy import units
+from astropy.io import fits
+from chimera.util.sextractor import SExtractor
+
+try:
+    from donut import zernmap
+except ImportError:
+    zernmap = None
+
+log = logging.getLogger(__name__.replace("chimera_autoalign", "chimera"))
+
+if zernmap is not None:
+    # keep zernmap's clipping passes in chimera's log, as production does
+    zernmap.log = log
+
+
+class MkOpticsException(Exception):  # noqa: N818
     pass
 
-class HexapodAxes():
-    
-    _x = 0.*units.meter
-    _y = 0.*units.meter
-    _z = 0.*units.meter
-    _u = 0.*units.degree
-    _v = 0.*units.degree
-    _w = 0.*units.degree
 
-    _seeing = 0.*units.arcsec
+class HexapodAxes:
+    # py2 ran this as an old-style class whose setters never fired: plain values
+    def __init__(self):
+        self._x = 0.0 * units.meter
+        self._y = 0.0 * units.meter
+        self._z = 0.0 * units.meter
+        self._u = 0.0 * units.degree
+        self._v = 0.0 * units.degree
+        self._w = 0.0 * units.degree
+        self._seeing = 0.0 * units.arcsec
 
-    @units.quantity_input(x=units.meter)
-    def setX(self,x):
-        self._x = x
-    @units.quantity_input(y=units.meter)
-    def setY(self,y):
-        self._y = y
-    @units.quantity_input(z=units.meter)
-    def setZ(self,z):
-        self._z = z
-    @units.quantity_input(u=units.degree)
-    def setU(self,u):
-        self._u = u
-    @units.quantity_input(v=units.degree)
-    def setV(self,v):
-        self._v = v
-    @units.quantity_input(w=units.degree)
-    def setW(self,w):
-        self._w = w
-    @units.quantity_input(s=units.arcsec)
-    def setSeeing(self,s):
-        self._s = s
-
-    def getX(self):
+    @property
+    def x(self):
         return self._x
-    def getY(self):
-        return self._y
-    def getZ(self):
-        return self._z
-    def getU(self):
-        return self._u
-    def getV(self):
-        return self._v
-    def getW(self):
-        return self._w
-    def getSeeing(self):
-        return self._s
 
-    x = property(getX,setX)
-    y = property(getY,setY)
-    z = property(getZ,setX)
-    u = property(getU,setU)
-    v = property(getV,setV)
-    w = property(getW,setW)
-    seeing = property(getSeeing,setSeeing)
+    @x.setter
+    @units.quantity_input(value=units.meter)
+    def x(self, value):
+        self._x = value
+
+    @property
+    def y(self):
+        return self._y
+
+    @y.setter
+    @units.quantity_input(value=units.meter)
+    def y(self, value):
+        self._y = value
+
+    @property
+    def z(self):
+        return self._z
+
+    @z.setter
+    @units.quantity_input(value=units.meter)
+    def z(self, value):
+        self._z = value
+
+    @property
+    def u(self):
+        return self._u
+
+    @u.setter
+    @units.quantity_input(value=units.degree)
+    def u(self, value):
+        self._u = value
+
+    @property
+    def v(self):
+        return self._v
+
+    @v.setter
+    @units.quantity_input(value=units.degree)
+    def v(self, value):
+        self._v = value
+
+    @property
+    def w(self):
+        return self._w
+
+    @w.setter
+    @units.quantity_input(value=units.degree)
+    def w(self, value):
+        self._w = value
+
+    @property
+    def seeing(self):
+        return self._seeing
+
+    @seeing.setter
+    @units.quantity_input(value=units.arcsec)
+    def seeing(self, value):
+        self._seeing = value
 
     def __getitem__(self, item):
-        if item == 'comma':
-            return {'X':self.x,'Y':self.y}
-        elif item == 'astigmatism':
-            return {'U':self.u,'V':self.v}
-        elif item == 'focus':
-            return {'Z':self.z}
+        if item == "comma":
+            return {"X": self.x, "Y": self.y}
+        elif item == "astigmatism":
+            return {"U": self.u, "V": self.v}
+        elif item == "focus":
+            return {"Z": self.z}
         else:
-            raise IndexError('Options are: comma, astigmatism or focus.')
+            raise IndexError("Options are: comma, astigmatism or focus.")
 
     def __setitem__(self, key, value):
-        if key == 'comma':
-            self.x,self.y = value[0],value[1]
-        elif key == 'astigmatism':
-            self.u,self.v = value[0],value[1]
-        elif key == 'focus':
+        if key == "comma":
+            self.x, self.y = value[0], value[1]
+        elif key == "astigmatism":
+            self.u, self.v = value[0], value[1]
+        elif key == "focus":
             self.z = value
         else:
-            raise IndexError('Options are: comma, astigmatism or focus. Got %s' % key)
+            raise IndexError(f"Options are: comma, astigmatism or focus. Got {key}")
+
+    def to_dict(self):
+        """Plain floats for the bus: x, y, z in mm; u, v, w in deg; seeing in arcsec."""
+        return {
+            "x": float(self.x.to(units.mm).value),
+            "y": float(self.y.to(units.mm).value),
+            "z": float(self.z.to(units.mm).value),
+            "u": float(self.u.to(units.degree).value),
+            "v": float(self.v.to(units.degree).value),
+            "w": float(self.w.to(units.degree).value),
+            "seeing": float(self.seeing.to(units.arcsec).value),
+        }
+
 
 class MkOptics(SExtractor):
-
-    ZERNPAR = { "donpar":[ {    "D": 0.8200  ,
-                               "EPS": 0.322 ,
-                               "ALAMBDA": 0.800000 ,
-                               "PIXEL": 0.55000 ,
-                               "NGRID": 64 ,
-                               "RON": 10.0000 ,
-                               "EADU": 2.00000 ,
-                               "THRESH": 0.0500000 ,
-                               "NZER": 8 ,
-                               "DATADIR": "./"  ,
-                               "STATIC": ""  ,
-                               "RESULT": "donut.dat" ,
-                               "PARFILE": "donut.par" ,
-                               "IMFILE": "focus.fits" ,
-                               "XC": 6869 ,
-                               "YC": 4566 ,
-                               "EFOC": 1
-                            }
-                        ]
-                }
+    # D, EPS, PIXEL and the rest are overwritten by the AutoAlign config
+    ZERNPAR = {
+        "donpar": [
+            {
+                "D": 0.83,
+                "EPS": 0.42,
+                "ALAMBDA": 0.800000,
+                "PIXEL": 0.55000,
+                "NGRID": 64,
+                "RON": 10.0000,
+                "EADU": 2.00000,
+                "THRESH": 0.0500000,
+                "NZER": 8,
+                "DATADIR": "./",
+                "STATIC": "",
+                "RESULT": "donut.dat",
+                "PARFILE": "donut.par",
+                "IMFILE": "focus.fits",
+                "EFOC": 1,
+            }
+        ]
+    }
 
     def __init__(self):
         """
@@ -126,168 +170,206 @@ class MkOptics(SExtractor):
         SExtractor.__init__(self)
 
         # Basic sextractor configuration for donut detection
-        self.config['PIXEL_SCALE'] = 0.55
-        self.config['BACK_TYPE'] = "AUTO"
-        self.config['SATUR_LEVEL'] = 60000
-        self.config['DETECT_MINAREA'] = 200
-        self.config['DETECT_THRESH'] = 10.0
-        self.config['VERBOSE_TYPE'] = "QUIET"
-        self.config['PARAMETERS_LIST'] = ["NUMBER",'X_IMAGE', 'Y_IMAGE',
-                                         "XWIN_IMAGE", "YWIN_IMAGE",
-                                         "FLUX_BEST", "FWHM_IMAGE",
-                                         "FLAGS"]
+        self.config["PIXEL_SCALE"] = 0.55
+        self.config["BACK_TYPE"] = "AUTO"
+        self.config["SATUR_LEVEL"] = 60000
+        self.config["DETECT_MINAREA"] = 200
+        self.config["DETECT_THRESH"] = 10.0
+        self.config["VERBOSE_TYPE"] = "QUIET"
+        self.config["PARAMETERS_LIST"] = [
+            "NUMBER",
+            "X_IMAGE",
+            "Y_IMAGE",
+            "XWIN_IMAGE",
+            "YWIN_IMAGE",
+            "FLUX_BEST",
+            "FWHM_IMAGE",
+            "FLAGS",
+        ]
 
-        self._useMPI = True
-        self._mpithreads = 8
-        self.setCFP(0.*units.meter)
-        self.setPixScale(0.*units.mm)
+        self.zernpar = copy.deepcopy(self.ZERNPAR)
 
-        self.sign_x = +1.
-        self.sign_y = +1.
-        self.sign_u = +1.
-        self.sign_v = +1.
+        self._use_mpi = True
+        self._mpi_threads = 8
+        self.donut_command = "donut"
+        self.donut_timeout = 300.0
+        # pixel of the optical axis for zernmap; None is the frame centre
+        self.zernmap_center = None
+        self.set_cfp(0.0 * units.meter)
+        self.set_pix_scale(0.0 * units.mm)
 
+        self.sign_x = +1.0
+        self.sign_y = +1.0
+        self.sign_u = +1.0
+        self.sign_v = +1.0
 
     @units.quantity_input(cfp=units.meter)
-    def setCFP(self,cfp):
+    def set_cfp(self, cfp):
         self._cfp = cfp
 
-    @units.quantity_input(pix2mm=units.meter)
-    def setPixScale(self,pix):
+    @units.quantity_input(pix=units.meter)
+    def set_pix_scale(self, pix):
         self._pix = pix
 
-    def getCFP(self):
+    def get_cfp(self):
         return self._cfp
 
-    def getPixScale(self):
+    def get_pix_scale(self):
         return self._pix
 
-    cfp = property(getCFP,setCFP)
-    pixscale = property(getPixScale,setPixScale)
+    cfp = property(get_cfp, set_cfp)
+    pixscale = property(get_pix_scale, set_pix_scale)
 
-    def useMPI(self,opt=None):
+    def use_mpi(self, opt=None):
         if opt is None:
-            return self._useMPI
-        elif type(opt) == bool:
-            self._useMPI = opt
+            return self._use_mpi
+        elif isinstance(opt, bool):
+            self._use_mpi = opt
         else:
-            log.warning('Input should be boolean or None. Got %s'%type(opt))
-            return self._useMPI
+            log.warning(f"Input should be boolean or None. Got {type(opt)}")
+            return self._use_mpi
 
-    def setMPIThreads(self,n):
-        self._mpithreads = n
+    def set_mpi_threads(self, n):
+        self._mpi_threads = n
 
-    def getMPIThreads(self):
-        return self._mpithreads
+    def get_mpi_threads(self):
+        return self._mpi_threads
 
-    def setupDonut(self,path=None):
+    def set_donut_parameters(self, **params):
+        """Update the donut parameters (ZERNPAR keys: D, EPS, PIXEL, ...)."""
+        self.zernpar["donpar"][0].update(params)
+
+    def setup_donut(self, path=None):
         """
         Look for Donut program ('donut').
         If a full path is provided, only this path is checked.
-        Raise a DonutException if it failed.
+        Raise a MkOpticsException if it failed.
         Return program and version if it succeed.
         """
 
-        candidates = ['donut','donut.py']
-
-        if (path):
-            candidates = [path]
+        candidates = [path] if path else ["donut", "donut.py"]
 
         selected = None
+        versionline = ""
         for candidate in candidates:
             try:
-                cmd = '%s -h'%candidate
-                p = Popen(candidate, shell=True,
-                                     stdin=PIPE, stdout=PIPE,
-                                     stderr=STDOUT, close_fds=True)
-                (_out_err, _in) = (p.stdout, p.stdin)
-                versionline = _out_err.read()
-                if (versionline.find("Donut") != -1):
-                    selected = candidate
-                    break
-            except IOError:
+                p = subprocess.run(
+                    shlex.split(candidate),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+            except (OSError, subprocess.TimeoutExpired):
                 continue
+            versionline = p.stdout + p.stderr
+            if versionline.find("Donut") != -1:
+                selected = candidate
+                break
 
         if selected is None:
-            raise MkOpticsException, \
-                """
-                  Cannot find Donut program. Check your PATH,
-                  or provide the Donut program path in the constructor.
-                  """
+            raise MkOpticsException(
+                "Cannot find Donut program. Check your PATH, "
+                "or provide the Donut program path in the constructor."
+            )
 
-        _program = selected
-
-        # print versionline
-        _version_match = re.search("[Vv]ersion ([0-9\.])+", versionline)
+        _version_match = re.search(r"[Vv]ersion ([0-9.])+", versionline)
         if not _version_match:
-            raise MkOpticsException, \
-                "Cannot determine Donut version."
+            raise MkOpticsException("Cannot determine Donut version.")
 
         _version = _version_match.group()[8:]
         if not _version:
-            raise MkOpticsException, \
-                "Cannot determine Donut version."
+            raise MkOpticsException("Cannot determine Donut version.")
 
-        # print "Use " + self.program + " [" + self.version + "]"
+        return selected, _version
 
-        return _program, _version
+    def donut_argv(self, ffile, parfile, catalog, outname):
+        """The donut command line, under mpirun when more than one rank is used."""
+        command = self.donut_command
+        if isinstance(command, str):
+            command = shlex.split(command)
+        argv = [*command, "-i", ffile, "-p", parfile, "-c", catalog, "-o", outname]
 
+        threads = int(self.get_mpi_threads() or 0)
+        if self.use_mpi() and threads > 1:
+            argv = ["mpirun", "-np", str(threads), *argv]
 
-    def align(self,ffile):
-        '''
+        return argv
 
-        :param file: Image to be processed.
-        :return:
-        '''
+    def run_donut(self, ffile, parfile, catalog, outname):
+        argv = self.donut_argv(ffile, parfile, catalog, outname)
 
-        log.debug('Running sextractor')
+        log.debug(f"Running donut with {self.get_mpi_threads():d} cores")
+        log.debug(" ".join(argv))
+        try:
+            subprocess.run(
+                argv,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=self.donut_timeout,
+                check=True,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise MkOpticsException(
+                f"donut did not finish in {self.donut_timeout} s: {' '.join(argv)}"
+            ) from e
+        except subprocess.CalledProcessError as e:
+            tail = (e.stderr or "").strip().splitlines()[-5:]
+            raise MkOpticsException(
+                f"donut failed with exit code {e.returncode}: " + " | ".join(tail)
+            ) from e
+        except OSError as e:
+            raise MkOpticsException(f"Could not run donut ({argv[0]}): {e}") from e
+
+    def align(self, ffile):
+        """
+        :param ffile: Image file to be processed.
+        :return: HexapodAxes with the measured offsets.
+        """
+
+        if zernmap is None:
+            raise MkOpticsException(
+                "The 'donut' package is required for optical alignment. "
+                "Install this plugin with the 'donut' extra to enable it."
+            )
+
+        log.debug("Running sextractor")
         self.run(ffile, clean=False)
 
         # Now calculates Zernike coeficients.
-        outname = ffile.replace('.fits','_zern.npy')
+        outname = ffile.replace(".fits", "_zern.npy")
 
-        tmpCat = NamedTemporaryFile(delete=False)
-        with open(tmpCat.name,'w') as fp:
-            json.dump(self.ZERNPAR,fp)
+        with NamedTemporaryFile("w", suffix=".json", delete=False) as fp:
+            json.dump(self.zernpar, fp)
+            parfile = fp.name
 
-        #program,version = self.setupDonut(os.path.expanduser('~/Develop/donut/script/donut'))
-        program,version = os.path.expanduser('~/Develop/donut/script/donut'),"0.0"
+        try:
+            self.run_donut(
+                ffile, parfile, os.path.abspath(self.config["CATALOG_NAME"]), outname
+            )
+        finally:
+            os.unlink(parfile)
 
-        cmd = 'python %s -i %s -p %s -c %s -o %s'%(program,
-                                            ffile,
-                                            tmpCat.name,
-                                            self.config['CATALOG_NAME'],
-                                            outname)
+        log.info("Mapping hexapod position")
 
-        if self.useMPI():
-            cmd = 'mpirun -np %i %s'%(self.getMPIThreads(),cmd)
+        center = self.zernmap_center
+        if center is None:
+            hdr = fits.getheader(ffile)
+            center = [hdr["NAXIS1"] / 2.0, hdr["NAXIS2"] / 2.0]
 
-        log.debug('Running donut with %i cores'%self.getMPIThreads())
-        log.debug(cmd)
-        p = Popen(cmd,shell=True,stdout=PIPE,stderr=PIPE)
-        p.wait()
+        zmap = zernmap.ZernMap(
+            cfp=self.get_cfp(), pix2mm=self.get_pix_scale(), center=list(center)
+        )
 
-        log.info('Mapping hexapod position')
+        # flatten any leading axes: (ranks, per-rank, cols) or (sources, cols)
+        rcat = np.load(outname)
+        rcat = rcat.reshape(-1, rcat.shape[-1]).T
 
-        hdr = fits.getheader(ffile)
+        # preserved on purpose: failed fits (flag 0, all-zero rows) still reach zernmap
+        cat = rcat[1:]
 
-        zmap = donut.zernmap.ZernMap(cfp = self.getCFP(),
-                       pix2mm = self.getPixScale(),
-                       center = [2500, 6270]) #[9216/2,9232/2] ) #[0,0]) # [hdr['NAXIS1']/2,hdr['NAXIS2']/2])
-
-        # zmap.maxreject = 1000
-        rcat = np.load(outname).T
-
-        cat = np.array([])
-
-        for col in rcat:
-            cat = np.append(cat,np.array([col.reshape(-1),]))
-        cat = cat.reshape(rcat.shape[0],-1)
-
-        fitmask = cat[0] == 1
-        cat = cat[1:]
-
-        log.debug('cat.shape: %s'%cat.shape.__str__())
+        log.debug(f"cat.shape: {cat.shape}")
 
         id_seeing = 2
         id_focus = 5
@@ -296,22 +378,27 @@ class MkOptics(SExtractor):
         id_commay = 8
         id_commax = 9
 
-        planeU = zmap.astigmatism(cat[0],cat[1],cat[id_astigx]*self.config['PIXEL_SCALE'],0)
-        planeV = zmap.astigmatism(cat[0],cat[1],cat[id_astigy]*self.config['PIXEL_SCALE'],1)
-        log.debug('cat[0]/cat[%i]: %s'%(id_commax,cat[id_commay].shape.__str__()))
-        comaX,mask = zmap.comma([cat[0],cat[1]],cat[id_commax]*self.config['PIXEL_SCALE'],0,xrange=10.,niter = 3)
-        comaY,mask = zmap.comma([cat[0],cat[1]],cat[id_commay]*self.config['PIXEL_SCALE'],1,xrange=10.,niter = 3)
-        focus = zmap.map(cat[0],cat[1],cat[id_focus]*self.config['PIXEL_SCALE'])
-        seeing = zmap.map(cat[0],cat[1],cat[id_seeing])
+        pixel_scale = self.config["PIXEL_SCALE"]
 
-        hOffSet = HexapodAxes()
+        plane_u = zmap.astigmatism(cat[0], cat[1], cat[id_astigx] * pixel_scale, 0)
+        plane_v = zmap.astigmatism(cat[0], cat[1], cat[id_astigy] * pixel_scale, 1)
+        log.debug(f"cat[0]/cat[{id_commax:d}]: {cat[id_commay].shape}")
+        coma_x, mask = zmap.comma(
+            [cat[0], cat[1]], cat[id_commax] * pixel_scale, 0, xrange=10.0, niter=3
+        )
+        coma_y, mask = zmap.comma(
+            [cat[0], cat[1]], cat[id_commay] * pixel_scale, 1, xrange=10.0, niter=3
+        )
+        focus = zmap.map(cat[0], cat[1], cat[id_focus] * pixel_scale)
+        seeing = zmap.map(cat[0], cat[1], cat[id_seeing])
 
-        hOffSet.u = self.sign_u*(planeU['U']+planeV['U'])/2.
-        hOffSet.v = self.sign_v*(planeU['V']+planeV['V'])/2.
-        hOffSet.x = self.sign_x*np.poly1d(comaX)(0.)*units.mm
-        hOffSet.y = self.sign_y*np.poly1d(comaY)(0.)*units.mm
-        hOffSet.z = focus[2]/10.*units.mm
-        hOffSet.seeing = seeing[2]*units.arcsec
+        offset = HexapodAxes()
 
-        return hOffSet
+        offset.u = self.sign_u * (plane_u["U"] + plane_v["U"]) / 2.0
+        offset.v = self.sign_v * (plane_u["V"] + plane_v["V"]) / 2.0
+        offset.x = self.sign_x * np.poly1d(coma_x)(0.0) * units.mm
+        offset.y = self.sign_y * np.poly1d(coma_y)(0.0) * units.mm
+        offset.z = focus[2] / 10.0 * units.mm
+        offset.seeing = seeing[2] * units.arcsec
 
+        return offset

@@ -1,353 +1,278 @@
-#! /usr/bin/env python
-# -*- coding: iso-8859-1 -*-
-
-# chimera - observatory automation system
-# Copyright (C) 2006-2007  P. Henrique Silva <henrique@astro.ufsc.br>
-
-# This program is free software; you can redistribute it and/or
-# modify it under the terms of the GNU General Public License
-# as published by the Free Software Foundation; either version 2
-# of the License, or (at your option) any later version.
-
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-
-# You should have received a copy of the GNU General Public License
-# along with this program; if not, write to the Free Software
-# Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA
-# 02110-1301, USA.
-
-from chimera.core.cli import ChimeraCLI, action, parameter, ParameterType
-from chimera.core.callback import callback
-from chimera.util.output import blue, green, red, yellow
-from chimera_autoalign.controllers.m2control import State
-#from chimera.core.exceptions import ChimeraException
-from astropy import units as u
+#!/usr/bin/env python
+# SPDX-FileCopyrightText: 2006-present Paulo Henrique Silva <ph.silva@gmail.com>
+# SPDX-FileCopyrightText: 2016-present Tiago Ribeiro de Souza <tiago.astro@gmail.com>
+# SPDX-FileCopyrightText: 2015-present William Schoenell <wschoenell@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
 
 import sys
-import time
-import os
-import re
+import threading
+
+from chimera.cli.cli import ChimeraCLI, action
+from chimera.util.output import green, red
+
+from chimera_autoalign.controllers.m2control import State
+
 
 class ChimeraM2Control(ChimeraCLI):
-
     def __init__(self):
         ChimeraCLI.__init__(
-            self, "chimera-m2control", "Focuser/Hexapod controller", 0.1, port=9004)
+            self, "chimera-m2control", "Focuser/Hexapod controller", "0.1"
+        )
 
-        self.addHelpGroup("FOCUS", "Focus")
-        self.addInstrument(name="m2control",
-                           cls="M2Control",
-                           required=True,
-                           helpGroup="M2Control",
-                           help="M2Control controller to be used")
+        self.add_help_group("M2CONTROL", "M2Control")
+        self.add_controller(
+            name="m2control",
+            cls="M2Control",
+            required=True,
+            help_group="M2CONTROL",
+            help="M2Control controller to be used",
+        )
+        self.add_instrument(
+            name="tel",
+            cls="Telescope",
+            required=True,
+            help_group="M2CONTROL",
+            help="Telescope instrument to be used",
+        )
 
-        self.addInstrument(name="tel",
-                           cls="Telescope",
-                           required=True,
-                           helpGroup="M2Control",
-                           help="Telescope controller to be used")
+        self.add_parameters(
+            dict(
+                name="name",
+                long="name",
+                default="",
+                help="Name to use for the current state on lookup table.",
+                metavar="NAME",
+            ),
+            dict(
+                name="filename",
+                long="file",
+                short="f",
+                help="Filename of the lookup table.",
+                metavar="FILENAME",
+            ),
+        )
 
-        self.addParameters(dict(name="name",
-                                long="name",
-                                helpGroup="",
-                                default="",
-                                help="Name to use for the current state on lookup table.",
-                                metavar="FILENAME"))
+        self.add_help_group("ACTION", "Actions")
 
-        self.addParameters(dict(name="filename",
-                                long="file",
-                                short="f",
-                                helpGroup="",
-                                default=None,
-                                help="Filename of the lookup table.",
-                                metavar="FILENAME"))
-
-    @action(helpGroup="ACTION",
-            help="Display information about m2 control law.")
-    def info(self, options):
-
-        if not self.m2control:
-            self.exit(
-                "No Autoalign controller available. Try --autofocus=..., or --help.")
-
-        state = self.m2control.getState()
+    def _check_stopped(self, what):
+        state = self.m2control.get_state()
         if state == State.ACTIVE:
-            color = green
-        else:
-            color = red
+            self.exit(
+                f"[{red('ERROR')}] Controller state is {green(str(state))}. "
+                f"Stop it before {what}."
+            )
 
-        self.out('Current state: %s ' % color(state.__str__()))
+    @action(help_group="ACTION", help="Display information about m2 control law.")
+    def info(self, options):
+        state = self.m2control.get_state()
+        color = green if state == State.ACTIVE else red
+
+        self.out(f"Current state: {color(str(state))} ")
 
         self.out("Reference position/offset:")
-        position = self.m2control.getRefPos() #getCurrentSavedPos()
-        offset = self.m2control.getRefOffset()
+        position = self.m2control.get_ref_pos()
+        offset = self.m2control.get_ref_offset()
 
-        self.out('# X: %12s / %12s\n'
-                 '# Y: %12s / %12s\n'
-                 '# Z: %12s / %12s (focus)\n'
-                 '# U: %12s / %12s\n'
-                 '# V: %12s / %12s\n' % (position.x, offset.x,
-                                         position.y, offset.y,
-                                         position.z, offset.z,
-                                         position.u, offset.u,
-                                         position.v, offset.v))
+        for axis in "xyzuv":
+            unit = "mm" if axis in "xyz" else "deg"
+            note = " (focus)" if axis == "z" else ""
+            self.out(
+                f"# {axis.upper()}: {position[axis]:12.6f} / {offset[axis]:12.6f} "
+                f"{unit}{note}"
+            )
+        self.out("")
 
-        # self.out("Reference offset:")
+        table = self.m2control.get_lookup_table()
+        self.out(f"Lookup Table ({self.m2control['table']}):")
+        self.out(f"Number of points: {len(table.get('ALT', []))}")
 
-        self.out("Lookup Table (%s):" % (self.m2control["table"]))
-        self.out("Number of points: %i" % len(self.m2control.getLookupTable()))
-
-    @action(helpGroup="ACTION",
-            help="load lookuptable.")
+    @action(help_group="ACTION", help="load lookuptable.")
     def load(self, options):
-
-        if not self.m2control:
-            self.exit(
-                "No Autoalign controller available. Try --autofocus=..., or --help.")
-
         if not options.filename:
-            self.exit("No table. Use \'-f\' option.")
+            self.exit("No table. Use '-f' option.")
 
-        self.out("Loading lookuptable from %s " % options.filename, end="")
+        self.out(f"Loading lookuptable from {options.filename} ", end="")
         try:
-            self.m2control.loadLookupTable(options.filename)
-        except Exception,e:
-            self.exit(red("FAILED"))
-        else:
-            self.exit(green("OK"))
+            self.m2control.load_lookup_table(options.filename)
+        except Exception as e:
+            self.exit(f"{red('FAILED')} ({e})")
+        self.out(green("OK"))
 
-
-    @action(helpGroup="ACTION",
-            help="Plot lookuptable data points.")
+    @action(help_group="ACTION", help="Plot lookuptable data points.")
     def show_table(self, options):
-
-        if not self.m2control:
-            self.exit(
-                "No Autoalign controller available. Try --autofocus=..., or --help.")
-
-        import matplotlib.pyplot as plt
         import numpy as np
+
+        try:
+            import matplotlib.pyplot as plt
+        except ImportError:
+            self.exit("show_table needs matplotlib installed.")
+
+        lookuptable = self.m2control.get_lookup_table()
+        az = np.asarray(lookuptable["AZ"], dtype=float)
+        alt = np.asarray(lookuptable["ALT"], dtype=float)
+
         plt.clf()
-        ax = plt.subplot(111, projection='polar')
+        ax = plt.subplot(111, projection="polar")
         ax.set_theta_zero_location("N")
-        lookuptable = self.m2control.getLookupTable()
-        ax.scatter(lookuptable["AZ"] * np.pi / 180., 90 - lookuptable["ALT"], marker = '.',
-                   color='r', alpha=1, s=20)
-        ax.plot(lookuptable["AZ"] * np.pi / 180., 90 - lookuptable["ALT"],
-                'b:')
+        ax.scatter(az * np.pi / 180.0, 90 - alt, marker=".", color="r", alpha=1, s=20)
+        ax.plot(az * np.pi / 180.0, 90 - alt, "b:")
 
         ax.grid(True)
-        # ax.set_ylim(90 - altitude_min + 10, 0)
         ax.set_yticklabels(90 - np.array(ax.get_yticks(), dtype=int))
         plt.show()
 
-    @action(helpGroup="ACTION",
-            help="Update position of the hexapod based on the lookuptable.")
+    @action(
+        help_group="ACTION",
+        help="Update position of the hexapod based on the lookuptable.",
+    )
     def update(self, options):
-
-        if not self.m2control:
-            self.exit(
-                "No Autoalign controller available. Try --autofocus=..., or --help.")
-
-        state = self.m2control.getState()
+        state = self.m2control.get_state()
         if state == State.ACTIVE:
-            self.exit("Controller state is %s. Stop it before manually updating." % green(state.__str__()))
+            self.exit(
+                f"Controller state is {green(str(state))}. "
+                "Stop it before manually updating."
+            )
 
         self.out("Updating M2 position.", end="")
         try:
             self.m2control.update()
-        except:
-            self.exit(red("FAILED"))
+        except Exception as e:
+            self.exit(f"{red('FAILED')} ({e})")
 
         self.out(green("OK"))
 
-    @action(helpGroup="ACTION",
-            help="Start M2 control law.")
+    @action(help_group="ACTION", help="Start M2 control law.")
     def activate(self, options):
-
-        if not self.m2control:
-            self.exit(
-                "No Autoalign controller available. Try --autofocus=..., or --help.")
-
         self.out("Activating M2 control law loop.", end="")
         self.m2control.activate()
         self.out(green("OK"))
 
-    @action(helpGroup="ACTION",
-            help="Start M2 control law.")
+    @action(
+        help_group="ACTION",
+        help="Print each M2 update until interrupted (Ctrl-C).",
+    )
     def monitor(self, options):
+        stopped = threading.Event()
 
-        if not self.m2control:
-            self.exit(
-                "No Autoalign controller available. Try --autofocus=..., or --help.")
+        def update_complete(position):
+            self.out(" ".join(f"{p[0]:+6.3f}" for p in position))
 
-        @callback(self.localManager)
-        def updateComplete(position):
+        self.m2control.update_complete += update_complete
 
-            ostr = ''
-            for p in position:
-                ostr += '%+6.3f '% p[0]
-            self.out(ostr)
+        try:
+            stopped.wait()
+        except KeyboardInterrupt:
+            pass
 
-        self.m2control.updateComplete += updateComplete
-
-        self.wait(abort=False)
-
-    @action(helpGroup="ACTION",
-            help="Stop M2 control law.")
+    @action(help_group="ACTION", help="Stop M2 control law.")
     def deactivate(self, options):
-
-        if not self.m2control:
-            self.exit(
-                "No Autoalign controller available. Try --autofocus=..., or --help.")
-
         self.out("Deactivating M2 control law loop.", end="")
         self.m2control.deactivate()
         self.out(green("OK"))
 
-    @action(helpGroup="ACTION",
-            help="Add current telescope and focuser state to lookup table.")
+    @action(
+        help_group="ACTION",
+        help="Add current telescope and focuser state to lookup table.",
+    )
     def add(self, options):
-
-        if not self.m2control:
-            self.exit(
-                "No Autoalign controller available. Try --autofocus=..., or --help.")
-
         self.out("Adding current state to lookup table.")
         self.m2control.add(options.name)
         self.out(green("OK"))
 
-    @action(helpGroup="ACTION",
-            help="Add current telescope and focuser state to lookup table.")
+    @action(
+        help_group="ACTION",
+        help="Recalibrate the reference position and offset from the current state.",
+    )
     def calibrate(self, options):
-
-        if not self.m2control:
-            self.exit(
-                "No Autoalign controller available. Try --autofocus=..., or --help.")
-
-        state = self.m2control.getState()
-        if state == State.ACTIVE:
-            self.exit("[%s] Controller state is %s. Stop it before calibrating." % (red("ERROR"),
-                                                                                    green(state.__str__())))
+        self._check_stopped("calibrating")
 
         self.out("Calibrating lookuptable")
         self.m2control.calibrate()
         self.out(green("OK"))
 
-    @action(helpGroup="ACTION",
-            help="Add current telescope and focuser state to lookup table.")
+    @action(help_group="ACTION", help="Fit the M2 control law to the lookup table.")
     def fit(self, options):
-
-        if not self.m2control:
-            self.exit(
-                "No Autoalign controller available. Try --autofocus=..., or --help.")
-
-        state = self.m2control.getState()
-        if state == State.ACTIVE:
-            self.exit("[%s] Controller state is %s. Stop it before fitting." % (red("ERROR"),
-                                                                                    green(state.__str__())))
+        self._check_stopped("fitting")
 
         self.out("Fitting M2 control law")
-        self.m2control.fitM2Control()
+        self.m2control.fit_m2_control()
         self.out(green("OK"))
 
-    @action(helpGroup="ACTION",
-            help="Save lookup table to a fits file.")
+    @action(help_group="ACTION", help="Save lookup table to a fits file.")
     def save(self, options):
+        if options.filename is None:
+            self.exit(f"[{red('FAIL')}] No file to save to. Give filename with '-f'")
 
-        if not self.m2control:
-            self.exit(
-                "No Autoalign controller available. Try --autofocus=..., or --help.")
+        self.out(f"Saving lookup table to {options.filename}.")
+        self.m2control.save_lookup_table(options.filename)
+        self.out(green("OK"))
 
-        if options.filename is not None:
-            self.out("Saving lookup table to %s." % options.filename)
-            self.m2control.saveLookupTable(options.filename)
-            self.out(green("OK"))
-        else:
-            self.out('[%s] No file to save to. Give filenema with \'-f\'' % (red('FAIL')))
+    @action(
+        name="set_curr_pos",
+        long="set-current-position",
+        help_group="ACTION",
+        help="Save the current position.",
+    )
+    def set_current_position(self, options):
+        self.out("Saving current position.")
+        self.m2control.save_position()
 
-    @action(name="set_curr_pos", long="set-current-position",
-            helpGroup="ACTION",
-            help="Set reference position.")
-    def setcurrpos(self, options):
-        if not self.m2control:
-            self.exit(
-                "No Autoalign controller available. Try --autofocus=..., or --help.")
+    @action(
+        name="set_ref_pos",
+        long="set-reference-position",
+        help_group="ACTION",
+        help="Set reference position.",
+    )
+    def set_reference_position(self, options):
+        self.out("Setting reference position.")
+        self.m2control.set_ref_pos()
 
-        self.out('Setting reference position.')
-        self.m2control.savePosition()
+    @action(
+        name="set_ref_offset",
+        long="set-reference-offset",
+        help_group="ACTION",
+        help="Set reference offset.",
+    )
+    def set_reference_offset(self, options):
+        self.out("Setting reference offset.")
+        self.m2control.set_ref_offset()
 
-    @action(name="set_ref_pos", long="set-reference-position",
-            helpGroup="ACTION",
-            help="Set reference position.")
-    def setrefpos(self, options):
-        if not self.m2control:
-            self.exit(
-                "No Autoalign controller available. Try --autofocus=..., or --help.")
+    @action(
+        name="set_offset",
+        long="set-offset",
+        help_group="ACTION",
+        help="Set offset with respect to current position.",
+    )
+    def set_offset(self, options):
+        self.out("Setting reference offset.")
+        self.m2control.setup_offset()
 
-        self.out('Setting reference position.')
-        self.m2control.setRefPos()
-
-    @action(name="set_ref_offset", long="set-reference-offset",
-            helpGroup="ACTION",
-            help="Set reference offset.")
-    def setrefoffset(self, options):
-        if not self.m2control:
-            self.exit(
-                "No Autoalign controller available. Try --autofocus=..., or --help.")
-
-        self.out('Setting reference offset.')
-        self.m2control.setRefOffset()
-
-    @action(name="set_offset", long="set-offset",
-            helpGroup="ACTION",
-            help="Set offset with respect to current position.")
-    def setoffset(self, options):
-        if not self.m2control:
-            self.exit(
-                "No Autoalign controller available. Try --autofocus=..., or --help.")
-
-        self.out('Setting reference offset.')
-        self.m2control.setupOffset()
-
-    @action(name="reset", long="reset",
-            helpGroup="ACTION",
-            help="Reset current position and offset to zero.")
-    def setrefoffset(self, options):
-        if not self.m2control:
-            self.exit(
-                "No Autoalign controller available. Try --autofocus=..., or --help.")
-
-        self.out('Resetting.')
+    @action(
+        name="reset",
+        long="reset",
+        help_group="ACTION",
+        help="Reset current position and offset to zero.",
+    )
+    def reset(self, options):
+        self.out("Resetting.")
         self.m2control.reset()
 
-    @action(name="go-to-reference", long="go-to-reference-position",
-            helpGroup="ACTION",
-            help="Go to reference position. Usefull when looses reference.")
-    def gorefoffset(self, options):
-        if not self.m2control:
-            self.exit(
-                "No Autoalign controller available. Try --autofocus=..., or --help.")
+    @action(
+        name="go_to_reference",
+        long="go-to-reference-position",
+        help_group="ACTION",
+        help="Go to reference position. Useful when the hexapod loses reference.",
+    )
+    def go_to_reference(self, options):
+        self.out("Going to reference position.")
+        self.m2control.go_ref_pos()
 
-        self.out('Going to reference position.')
-        self.m2control.goRefPos()
-
-    # def __abort__(self):
-    #     self.out("\naborting... ", end="")
-    #
-    #     # copy self.skyflat Proxy because we are running from a differente
-    #     # thread (yes, Pyro is tricky!)
-    #     autoalign = copy.copy(self.autoalign)
-    #     autoalign.abort()
 
 def main():
     cli = ChimeraM2Control()
     cli.run(sys.argv)
     cli.wait()
 
-if __name__ == '__main__':
 
+if __name__ == "__main__":
     main()
